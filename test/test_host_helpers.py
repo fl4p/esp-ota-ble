@@ -23,6 +23,29 @@ def fake_image(version=b"1.2.3-abc", magic=O.APP_DESC_MAGIC, pad=0x20):
     return head + desc + b"\x00" * 0x40
 
 
+class CmdWriteTimeout(unittest.TestCase):
+    def test_an_unacknowledged_command_write_fails_instead_of_hanging(self):
+        class Cli:
+            async def write_gatt_char(self, uuid, data, response=False):
+                await asyncio.Event().wait()   # BlueZ waiting on a pairing nobody answers
+        link = O.BleOtaLink("cmd", "notify", "fw")
+        link._cli = Cli()
+        link.CMD_WRITE_TIMEOUT = 0.05
+        async def run():
+            with self.assertRaisesRegex(O.OtaBleError, "pairing"):
+                await asyncio.wait_for(link.write_cmd("ping"), 5)
+        asyncio.run(run())
+
+    def test_a_backend_timeout_passes_through_unchanged(self):
+        class Cli:
+            async def write_gatt_char(self, uuid, data, response=False):
+                raise asyncio.TimeoutError()   # the native sender's own bound
+        link = O.BleOtaLink("cmd", "notify", "fw")
+        link._cli = Cli()
+        with self.assertRaises(asyncio.TimeoutError):
+            asyncio.run(link.write_cmd("info"))
+
+
 class AppDesc(unittest.TestCase):
     def test_version_from_bytes(self):
         self.assertEqual(O.read_local_app_desc(fake_image()), "1.2.3-abc")

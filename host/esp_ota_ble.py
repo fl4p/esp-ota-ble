@@ -422,6 +422,10 @@ def require_link(link, what="this call", members=OtaLink.REQUIRED):
 class BleOtaLink:
     """A connected receiver: one command channel, one notify, one firmware sink."""
 
+    #: BlueZ holds an acked write to an encrypted characteristic while it tries a pairing it cannot
+    #: finish (bond lost on one side, no agent), and the write never returns (> 9 min, 2026-12-15).
+    CMD_WRITE_TIMEOUT = 60.0   # room for a human to answer a first-bond passkey prompt
+
     def __init__(self, cmd_uuid, notify_uuid, fw_uuid, *, chunk=0):
         self.cmd_uuid = cmd_uuid
         self.notify_uuid = notify_uuid
@@ -535,7 +539,14 @@ class BleOtaLink:
             line += b"\n"
         # With response: a command that is silently dropped costs the whole
         # transfer, and one acked write per command is free.
-        await self._cli.write_gatt_char(self.cmd_uuid, line, response=True)
+        # Own task, not wait_for: a backend's own TimeoutError (the native sender bounds its writes,
+        # query_info() falls back on it) must pass through unchanged.
+        w = asyncio.ensure_future(self._cli.write_gatt_char(self.cmd_uuid, line, response=True))
+        if not (await asyncio.wait({w}, timeout=self.CMD_WRITE_TIMEOUT))[0]:
+            w.cancel()
+            raise OtaBleError("command write not acknowledged within %.0f s; the link may need pairing "
+                              "(bond missing on the device or the host)" % self.CMD_WRITE_TIMEOUT)
+        w.result()
 
     def _cb_peripheral(self):
         """CoreBluetooth's CBPeripheral for this link, or None off macOS.
